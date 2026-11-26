@@ -68,7 +68,7 @@ namespace EnqueueIt.Internal
                 }
                 Task.Delay(waitTime).Wait();
             }
-            JobCompleted(bgJobId, jobExec.Error);
+            JobCompleted(bgJobId, jobExec.Error, jobExec.FailureException);
         }
 
         internal void MonitorMicroservice(Process process)
@@ -141,8 +141,9 @@ namespace EnqueueIt.Internal
             JobCompleted(bgJobId, process.ExitCode != 0 ? new JobError(process.StandardError) : null);
         }
 
-        private void JobCompleted(Guid bgJobId, JobError err)
+        private void JobCompleted(Guid bgJobId, JobError err, Exception failureException = null)
         {
+            BackgroundJob completedJob = null;
             using (new DistributedLock(bgJobId.ToString()))
             {
                 var bgJob = GlobalConfiguration.Current.Storage.GetBackgroundJob(bgJobId);
@@ -168,13 +169,20 @@ namespace EnqueueIt.Internal
                         }
                     }
                     GlobalConfiguration.Current.Storage.SaveBackgroundJob(bgJob);
-                    if (bgJob.Status == JobStatus.Failed)
-                        GlobalConfiguration.Current.Logger.LogError($"JobId [{bgJobId}] - [{bgJob.Job?.JobArgument?.MethodName}] in Queue [{bgJob.Job.Queue}] has Failed! Reason: {bgJob.Error.Message} - Arguments: [{string.Join(", ",bgJob.Job?.JobArgument?.Arguments.Select(x => string.Concat(x.Name, ":", x.Value)))}]");
-                    else
-                        GlobalConfiguration.Current.Logger.LogDebug($"{bgJob.Job.Type} {bgJobId} is {bgJob.Status}");
+                    completedJob = bgJob;
                 }
                 workers.WorkerDisposed(queue.Name);
             }
+
+            // Persist completion and release the worker/lock before calling external sinks.
+            // A reporter failure must not change the job result or consume a worker slot.
+            if (completedJob?.Status == JobStatus.Failed)
+                GlobalConfiguration.Current.Logger.LogError(failureException,
+                    "JobId [{JobId}] - [{JobMethod}] in Queue [{JobQueue}] has Failed! Reason: {JobErrorMessage}",
+                    bgJobId, completedJob.Job?.JobArgument?.MethodName, completedJob.Job?.Queue, err.Message);
+            else if (completedJob != null)
+                GlobalConfiguration.Current.Logger.LogDebug("{JobType} {JobId} is {JobStatus}",
+                    completedJob.Job?.Type, bgJobId, completedJob.Status);
         }
     }
 }

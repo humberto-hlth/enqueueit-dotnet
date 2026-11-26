@@ -35,6 +35,8 @@ namespace EnqueueIt.Internal
         DateTime? canceledAt;
         internal Thread Thread { get; set; }
         internal JobError Error { get; private set; }
+        // Runtime-only: never add the exception object to the persisted JobError contract.
+        internal Exception FailureException { get; private set; }
         
         internal JobExecution(Guid bgJobId)
         {
@@ -75,7 +77,14 @@ namespace EnqueueIt.Internal
                 }
                 catch (Exception ex)
                 {
-                    Error = new JobError(ex.InnerException ?? ex);
+                    // Remove only the wrapper introduced by Invoke or Task.Wait. Preserve
+                    // application inner exceptions, including multi-error aggregates.
+                    FailureException = ex is TargetInvocationException && ex.InnerException != null
+                        ? ex.InnerException
+                        : ex is AggregateException aggregate && aggregate.InnerExceptions.Count == 1
+                            ? aggregate.InnerExceptions[0]
+                            : ex;
+                    Error = new JobError(FailureException);
                 }
                 GC.Collect();
             });
